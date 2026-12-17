@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""gtasm: Turbo Assembler en Linux (DOSBox para 16 bits, Wine para 32 bits)."""
+import os, sys, shutil, subprocess
+from pathlib import Path
+
+HOME = Path(os.environ.get("GTASM_HOME", Path.home() / ".local/share/gtasm"))
+WORK = Path.home() / ".cache/gtasm"
+
+def tools():
+    for p in (HOME / "tools").rglob("*"):
+        if p.name.upper() == "TASM.EXE":
+            return p.parent.parent
+    sys.exit("No encuentro TASM.EXE; ejecuta install.sh con el .msi")
+
+def prepare(src):
+    shutil.rmtree(WORK, ignore_errors=True)
+    WORK.mkdir(parents=True)
+    for f in src.parent.iterdir():
+        if f.suffix.lower() in (".asm", ".inc"):
+            shutil.copy(f, WORK / f.name.upper())
+    shutil.copy(src, WORK / "PROG.ASM")
+
+def dosbox(cmds, close):
+    exe = shutil.which("dosbox") or shutil.which("dosbox-staging")
+    if not exe:
+        sys.exit("Instala dosbox-staging")
+    base = [f'mount c "{tools()}"', f'mount d "{WORK}"',
+            r"set PATH=Z:\;C:\BIN", "d:"]
+    args = [exe]
+    for c in base + cmds + (["exit"] if close else []):
+        args += ["-c", c]
+    subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def is32(src):
+    t = src.read_text(errors="ignore").lower()
+    return any(l.split()[:2] == [".model", "flat"] or l.split()[:2] == [".model", "flat,"]
+               for l in t.splitlines())
+
+def build32(src):
+    t = tools()
+    wine = shutil.which("wine") or sys.exit("Instala wine para 32 bits")
+    b = t / "BIN"
+    log = ""
+    for cmd in ([b / "TASM32.EXE", "/ml", "/zi", f"/i{t / 'INCLUDE'}", "PROG.ASM"],
+                [b / "TLINK32.EXE", "/v", "/Tpe", "/ap", f"/L{t / 'LIB'}",
+                 "PROG.OBJ,PROG.EXE,,IMPORT32.LIB"]):
+        r = subprocess.run([wine, *map(str, cmd)], cwd=WORK, capture_output=True,
+                           text=True, errors="replace")
+        log += r.stdout
+        if r.returncode:
+            break
+    return (WORK / "PROG.EXE").exists(), log
+
+def build(src):
+    prepare(src)
+    if is32(src):
+        return build32(src)
+    dosbox([f"C:\\BIN\\TASM {os.environ.get('GTASM_ASM','/zi')} /iC:\\INCLUDE PROG.ASM > OUT.TXT",
+            r"if exist PROG.OBJ C:\BIN\TLINK " + os.environ.get("GTASM_LINK","/v") + " PROG.OBJ >> OUT.TXT"], True)
+    out = WORK / "OUT.TXT"
+    log = out.read_text("cp437") if out.exists() else "DOSBox no genero salida"
+    ok = (WORK / "PROG.EXE").exists()
+    return ok, log
+
+def launch(src, debug=False):
+    ok, log = build(src)
+    print(log)
+    if not ok:
+        return False, log
+    if is32(src):
+        exe = [str(tools() / "BIN/TD32.EXE")] if debug else []
+        subprocess.run(["wine", "cmd", "/c", "start", "/wait", "cmd", "/k",
+                        *exe, "PROG.EXE"], cwd=WORK)
+    else:
+        dosbox([r"C:\BIN\TD PROG.EXE" if debug else "PROG.EXE"] +
+               (["pause"] if not debug and os.environ.get("GTASM_PAUSE","1") else []), True)
+    return True, log
+
+def ide(path=None):
+    import tkinter as tk, re, json, time
+    from tkinter import ttk, filedialog as fd, messagebox as mb, simpledialog as sd
+    cfgf = HOME / "config.json"
+    C = {"font": "monospace", "size": 12, "asm": "/zi", "link": "/v", "wrap": False,
+         "console": True, "pause": True, "autoscroll": True, "recent": [],
+         "bg": "white", "fg": "black", "kw": "blue", "reg": "darkred", "com": "green", "str": "purple"}
+    try: C.update(json.loads(cfgf.read_text()))
+    except Exception: pass
+    root = tk.Tk(); root.geometry("1000x700"); root.title("GUI Turbo Assembler (Linux)")
+    wrapv, conv = tk.BooleanVar(value=C["wrap"]), tk.BooleanVar(value=C["console"])
+    bar = tk.Frame(root); bar.pack(fill="x")
+    status = tk.Label(root, anchor="w"); status.pack(side="bottom", fill="x")
+    pane = tk.PanedWindow(root, orient="vertical"); pane.pack(fill="both", expand=True)
+    nb = ttk.Notebook(pane); out = tk.Text(pane, height=9)
+    pane.add(nb, stretch="always"); pane.add(out)
+    docs = {}
+    KW = r"\b(mov|add|sub|mul|div|inc|dec|cmp|test|and|or|xor|not|shl|shr|jmp|je|jne|jz|jnz|jg|jl|ja|jb|loop|call|ret|push|pop|int|lea|lods[bwd]|stos[bwd]|movs[bwd]|rep|cld|std|proc|endp|end|db|dw|dd|equ|macro|endm|offset|byte|word|ptr)\b"
+    RULES = [("kw", KW), ("reg", r"\b(e?[abcd]x|[abcd][lh]|e?[sd]i|e?[sb]p|[cdes]s)\b"),
+             ("str", r"\"[^\"\n]*\"|'[^'\n]*'"), ("com", r";.*")]
+    def cur():
+        return docs[nb.select()] if nb.select() else None
+    def paint(d=None):
+        d = d or cur()
+        if not d: return
+        t = d["t"]; s = t.get("1.0", "end-1c")
+        for tag, rx in RULES:
+            t.tag_remove(tag, "1.0", "end"); t.tag_config(tag, foreground=C[tag])
+            for m in re.finditer(rx, s, re.I):
+                t.tag_add(tag, f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+        n = int(t.index("end-1c").split(".")[0])
+        d["n"].config(state="normal"); d["n"].delete("1.0", "end")
+        d["n"].insert("1.0", "\n".join(map(str, range(1, n + 1)))); d["n"].config(state="disabled")
+        d["n"].yview_moveto(t.yview()[0])
+        ln, col = t.index("insert").split(".")
+        status.config(text=f"Línea {ln}, col {int(col)+1} | {n} líneas, {len(s)} caracteres")
+    def style():
+        for d in docs.values():
+            for w in (d["t"], d["n"]): w.config(font=(C["font"], C["size"]))
+            d["t"].config(bg=C["bg"], fg=C["fg"], insertbackground=C["fg"], wrap="word" if C["wrap"] else "none")
+        out.config(font=(C["font"], max(C["size"] - 2, 8))); paint()
+    def new(p=None, s=""):
+        f = tk.Frame(nb); n = tk.Text(f, width=5, fg="grey", bg="#eee", bd=0)
+        t = tk.Text(f, undo=True, bd=0, tabs="1c")
+        sb = tk.Scrollbar(f, command=lambda *a: (t.yview(*a), n.yview(*a)))
+        t.config(yscrollcommand=lambda a, b: (sb.set(a, b), n.yview_moveto(a)))
+        n.pack(side="left", fill="y"); sb.pack(side="right", fill="y"); t.pack(fill="both", expand=True)
+        t.insert("1.0", s); t.edit_reset(); t.edit_modified(False)
+        nb.add(f, text=p.name if p else "nuevo.asm"); nb.select(f)
+        docs[str(f)] = {"t": t, "n": n, "path": p}
+        t.bind("<KeyRelease>", lambda e: paint()); t.bind("<ButtonRelease-1>", lambda e: paint())
+        def enter(e):
+            ind = re.match(r"[ \t]*", t.get("insert linestart", "insert")).group()
+            t.insert("insert", "\n" + ind); t.see("insert"); paint(); return "break"
+        t.bind("<Return>", enter); style()
+    def load(p):
+        p = Path(p).resolve()
+        for k, d in docs.items():
+            if d["path"] == p: return nb.select(k)
+        if not p.exists(): return mb.showerror("Error", f"No existe {p}")
+        new(p, p.read_text("latin-1"))
+        C["recent"] = [str(p)] + [r for r in C["recent"] if r != str(p)][:9]; menus()
+    def open_(folder=None):
+        for p in fd.askopenfilenames(initialdir=folder, filetypes=[("ASM", "*.asm *.ASM *.inc *.INC"), ("Todo", "*")]): load(p)
+    def save(as_=False):
+        d = cur()
+        if not d: return False
+        if as_ or not d["path"]:
+            p = fd.asksaveasfilename(defaultextension=".asm")
+            if not p: return False
+            d["path"] = Path(p); nb.tab(nb.select(), text=d["path"].name)
+        d["path"].write_text(d["t"].get("1.0", "end-1c"), "latin-1", "replace")
+        d["t"].edit_modified(False); return True
+    def close():
+        d = cur()
+        if not d: return True
+        if d["t"].edit_modified():
+            a = mb.askyesnocancel("Sin guardar", f"¿Guardar {nb.tab(nb.select(), 'text')}?")
+            if a is None or (a and not save()): return False
+        k = nb.select(); nb.forget(k); del docs[k]; return True
+    def quit_():
+        while docs:
+            if not close(): return
+        HOME.mkdir(parents=True, exist_ok=True); cfgf.write_text(json.dumps(C)); root.destroy()
+    def act(kind):
+        d = cur()
+        if not d or not save(): return
+        os.environ.update(GTASM_ASM=C["asm"], GTASM_LINK=C["link"], GTASM_PAUSE="1" if C["pause"] else "")
+        out.insert("end", f"--- {kind} {d['path'].name} ---\n"); root.update()
+        try:
+            if kind == "build":
+                ok, log = build(d["path"])
+                if ok: shutil.copy(WORK / "PROG.EXE", d["path"].with_suffix(".exe"))
+            else: ok, log = launch(d["path"], kind == "debug")
+        except SystemExit as e: ok, log = False, str(e)
+        out.insert("end", log + ("\nOK\n" if ok else "\nHAY ERRORES\n"))
+        if C["autoscroll"]: out.see("end")
+        m = re.search(r"\*\*Error\*\* \S+?\((\d+)\)", log)
+        if m: goto(int(m.group(1)))
+    def goto(n=None):
+        d = cur()
+        n = n or sd.askinteger("Ir a línea", "Línea:")
+        if d and n:
+            t = d["t"]; t.mark_set("insert", f"{n}.0"); t.see("insert")
+            t.tag_remove("sel", "1.0", "end"); t.tag_add("sel", f"{n}.0", f"{n}.end"); t.focus(); paint()
+    def find(replace=False):
+        d = cur(); q = d and sd.askstring("Buscar", "Texto:")
+        if not q: return
+        t = d["t"]
+        if replace:
+            r = sd.askstring("Reemplazar", "Por:")
+            if r is None: return
+            s = t.get("1.0", "end-1c")
+            t.replace("1.0", "end-1c", re.sub(re.escape(q), lambda m: r, s, flags=re.I)); paint()
+        else:
+            i = t.search(q, "insert+1c", nocase=True)
+            if i:
+                t.mark_set("insert", i); t.see(i); t.tag_remove("sel", "1.0", "end")
+                t.tag_add("sel", i, f"{i}+{len(q)}c"); t.focus()
+    def lines(fn):
+        d = cur()
+        if not d: return
+        t = d["t"]; r = t.tag_ranges("sel")
+        a = t.index(f"{r[0] if r else 'insert'} linestart"); b = t.index(f"{r[1] if r else 'insert'} lineend")
+        t.replace(a, b, "\n".join(map(fn, t.get(a, b).split("\n")))); t.tag_add("sel", a, f"{b} lineend"); paint()
+    def move(step):
+        d = cur()
+        if not d: return
+        t = d["t"]; rows = t.get("1.0", "end-1c").split("\n")
+        i = int(t.index("insert").split(".")[0]) - 1; j = i + step
+        if 0 <= j < len(rows):
+            rows[i], rows[j] = rows[j], rows[i]; t.replace("1.0", "end-1c", "\n".join(rows)); t.mark_set("insert", f"{j+1}.0"); paint()
+    def zoom(k): C["size"] = max(6, C["size"] + k); style()
+    def toggle():
+        C["wrap"], C["console"] = wrapv.get(), conv.get()
+        pane.paneconfig(out, hide=not C["console"]); style()
+    def prefs():
+        w = tk.Toplevel(root); w.title("Preferencias"); v = {}
+        keys = ["font", "size", "asm", "link", "bg", "fg", "kw", "reg", "com", "str", "pause", "autoscroll"]
+        names = ["Fuente", "Tamaño", "Args TASM", "Args TLINK", "Fondo", "Texto", "Instrucciones", "Registros", "Comentarios", "Cadenas", "Pausar al terminar (1/0)", "Auto-scroll (1/0)"]
+        for i, (k, nm) in enumerate(zip(keys, names)):
+            tk.Label(w, text=nm).grid(row=i, column=0, sticky="w")
+            v[k] = tk.Entry(w); v[k].insert(0, int(C[k]) if isinstance(C[k], bool) else C[k]); v[k].grid(row=i, column=1)
+        def ok():
+            try:
+                new_ = {k: type(C[k])(int(e.get())) if isinstance(C[k], (bool, int)) else e.get() for k, e in v.items()}
+                for k in ("bg", "fg", "kw", "reg", "com", "str"): root.winfo_rgb(new_[k])
+            except Exception as ex: return mb.showerror("Valor inválido", str(ex))
+            C.update(new_); w.destroy(); style()
+        tk.Button(w, text="Guardar", command=ok).grid(columnspan=2)
+    def xopen(p): subprocess.Popen(["xdg-open", str(p)])
+    def props():
+        d = cur()
+        if d and d["path"] and d["path"].exists():
+            s = d["path"].stat(); mb.showinfo("Propiedades", f"{d['path']}\n{s.st_size} bytes\nModificado: {time.ctime(s.st_mtime)}")
+    def printf():
+        if save(): subprocess.run(["lp", str(cur()["path"])]) if shutil.which("lp") else mb.showerror("Imprimir", "Instala cups")
+    def doc(name):
+        f = next((p for p in (HOME / "tools").rglob("*") if p.name.lower() == name.lower()), None)
+        xopen(f) if f else mb.showerror("Ayuda", f"No encuentro {name}")
+    mbar = tk.Menu(root); root.config(menu=mbar)
+    def menus():
+        mbar.delete(0, "end")
+        def menu(name, items, parent=mbar):
+            m = tk.Menu(parent, tearoff=0); parent.add_cascade(label=name, menu=m)
+            for it in items:
+                if it: m.add_command(label=it[0], command=it[1])
+                else: m.add_separator()
+            return m
+        f = menu("Archivo", [("Nuevo  Ctrl+N", new), ("Abrir  Ctrl+O", open_), ("Ejemplos", lambda: open_(next((HOME / "tools").rglob("EXAMPLES"), None))),
+            ("Guardar  Ctrl+S", save), ("Guardar como", lambda: save(True)), ("Cerrar pestaña  Ctrl+W", close), None,
+            ("Imprimir", printf), ("Propiedades", props), ("Abrir carpeta", lambda: cur() and cur()["path"] and xopen(cur()["path"].parent)), None, ("Salir", quit_)])
+        menu("Recientes", [(r, lambda r=r: load(r)) for r in C["recent"]], f)
+        ev = lambda e: lambda: cur() and cur()["t"].event_generate(e)
+        menu("Editar", [("Deshacer", ev("<<Undo>>")), ("Rehacer", ev("<<Redo>>")), ("Cortar", ev("<<Cut>>")), ("Copiar", ev("<<Copy>>")), ("Pegar", ev("<<Paste>>")), ("Seleccionar todo", ev("<<SelectAll>>")), None,
+            ("Buscar  Ctrl+F", find), ("Reemplazar  Ctrl+H", lambda: find(True)), ("Ir a línea  Ctrl+G", goto), None,
+            ("Comentar", lambda: lines(lambda l: ";" + l)), ("Descomentar", lambda: lines(lambda l: re.sub(r"^(\s*);", r"\1", l))),
+            ("MAYÚSCULAS", lambda: lines(str.upper)), ("minúsculas", lambda: lines(str.lower)),
+            ("Subir línea  Alt+↑", lambda: move(-1)), ("Bajar línea  Alt+↓", lambda: move(1))])
+        v = menu("Ver", [("Acercar", lambda: zoom(1)), ("Alejar", lambda: zoom(-1)), ("Limpiar consola", lambda: out.delete("1.0", "end")), ("Preferencias", prefs)])
+        v.add_checkbutton(label="Ajustar texto", variable=wrapv, command=toggle)
+        v.add_checkbutton(label="Mostrar consola", variable=conv, command=toggle)
+        menu("Compilar", [("Compilar y enlazar  F7", lambda: act("build")), ("Ejecutar  F9", lambda: act("run")), ("Depurar con TD  F8", lambda: act("debug"))])
+        menu("Ayuda", [("Manual del original", lambda: doc("guitasm_guide.chm")), ("Ayuda de TASM", lambda: doc("TSM_HELP.TXT")), ("Ayuda de TLINK", lambda: doc("TLINK.TXT")), ("Cambios", lambda: doc("CHANGE.md")),
+            ("Acerca de", lambda: mb.showinfo("gtasm", "Reemplazo para Linux de GUI Turbo Assembler"))])
+    for label, fn in [("Nuevo", new), ("Abrir", open_), ("Guardar", save), ("Compilar", lambda: act("build")), ("Ejecutar", lambda: act("run")), ("Depurar", lambda: act("debug"))]:
+        tk.Button(bar, text=label, command=fn).pack(side="left")
+    for key, fn in {"<F7>": lambda: act("build"), "<F8>": lambda: act("debug"), "<F9>": lambda: act("run"), "<Control-n>": new, "<Control-o>": open_, "<Control-s>": save,
+                    "<Control-w>": close, "<Control-f>": find, "<Control-h>": lambda: find(True), "<Control-g>": goto, "<Alt-Up>": lambda: move(-1), "<Alt-Down>": lambda: move(1),
+                    "<Control-plus>": lambda: zoom(1), "<Control-minus>": lambda: zoom(-1)}.items():
+        root.bind_class("Text", key, lambda e, f=fn: (f(), "break")[1])
+    nb.bind("<<NotebookTabChanged>>", lambda e: paint())
+    root.protocol("WM_DELETE_WINDOW", quit_); menus(); toggle()
+    load(path) if path else new()
+    root.after(200, lambda: cur() and cur()["t"].focus())
+    if os.environ.get("GTASM_SELFTEST"): root.after(1500, quit_)
+    root.mainloop()
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a and a[0] in ("build", "run", "debug"):
+        src = Path(a[1]).resolve()
+        if a[0] == "build":
+            ok, log = build(src)
+            print(log)
+            if ok: shutil.copy(WORK / "PROG.EXE", src.with_suffix(".exe"))
+        else:
+            ok, _ = launch(src, a[0] == "debug")
+        sys.exit(0 if ok else 1)
+    ide(a[0] if a else None)
