@@ -8,7 +8,7 @@ Este repositorio **no incluye** TASM ni el instalador original: necesitas tu pro
 ## Instalación
 
 ```sh
-git clone https://github.com/TU_USUARIO/gtasm.git
+https://github.com/Mrl1nux/TurboAssemblerGUI-for-Arch
 cd gtasm
 bash install.sh /ruta/GUI_Turbo_Assembler_v5_1.msi
 ~/.local/bin/gtasm
